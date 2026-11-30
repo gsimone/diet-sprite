@@ -2,7 +2,7 @@
 
 You are helping a developer draw sprites with less overdraw, using `diet-sprite`. A sprite is usually drawn on a quad, and much of that quad is transparent: the GPU still shades those pixels. `diet-sprite` reads the image and makes a geometry that covers only the solid pixels. It is a three.js library and a command line tool (`diet-sprite bake`), and both make the same geometry from the same pixels.
 
-Install the library with `npm install https://pkg.pr.new/gsimone/diet-sprite/diet-sprite@main three`. The `diet-sprite` that the npm registry has is an older version with another API: if `StackedQuadsGeometry` is not exported, that is the one you have.
+Install the library with `npm install --allow-remote=all https://pkg.pr.new/gsimone/diet-sprite/diet-sprite@main three`. The `diet-sprite` that the npm registry has is an older version with another API: if `StackedQuadsGeometry` is not exported, that is the one you have. npm 12 and later refuse a package from a URL: `--allow-remote=all` allows it for this command, and `allow-remote=root` in the `.npmrc` of the project allows it for later calls of `npm install`. Add that line. pnpm needs neither.
 
 Work through the steps in order. Each one ends on a check: move on when it holds.
 

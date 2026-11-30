@@ -17,10 +17,12 @@ Working with a coding agent? Give it [this prompt](docs/agent-prompt.md): it pic
 ## In three.js
 
 ```bash
-npm install https://pkg.pr.new/gsimone/diet-sprite/diet-sprite@main three
+npm install --allow-remote=all https://pkg.pr.new/gsimone/diet-sprite/diet-sprite@main three
 ```
 
 The package is built from this repository by [pkg.pr.new](https://pkg.pr.new/~/gsimone/diet-sprite) on every commit. `@main` is the last commit of the main branch: put a commit hash in its place to stay on one build. The `diet-sprite` on npm is an older version, with another API.
+
+npm 12 and later refuse a package from a URL unless they are told to allow it: `--allow-remote=all` allows it for this command. Add `allow-remote=root` to the `.npmrc` of the project, so that later calls of `npm install` keep working. pnpm needs neither.
 
 ```js
 import { DietSpriteGeometry } from "diet-sprite";

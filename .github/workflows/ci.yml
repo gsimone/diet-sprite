@@ -1,6 +1,6 @@
 # Tests everything on every push and pull request, then publishes the library to pkg.pr.new,
 # without npm: each commit that passes gets a build that installs with
-#   npm i https://pkg.pr.new/gsimone/diet-sprite/diet-sprite@<commit, branch or pull request number>
+#   npm i --allow-remote=all https://pkg.pr.new/gsimone/diet-sprite/diet-sprite@<commit, branch or pull request number>
 # Publishing needs the pkg.pr.new GitHub App on the repository: https://github.com/apps/pkg-pr-new
 name: CI
 

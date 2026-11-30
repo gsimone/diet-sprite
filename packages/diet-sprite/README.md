@@ -5,7 +5,7 @@ Tight geometry around the solid pixels of sprites and flipbooks, for three.js, s
 A sprite is usually drawn on a quad, and a large part of that quad is transparent. `diet-sprite` reads the image and makes a `BufferGeometry` that covers only the solid pixels.
 
 ```bash
-npm install https://pkg.pr.new/gsimone/diet-sprite/diet-sprite@main three
+npm install --allow-remote=all https://pkg.pr.new/gsimone/diet-sprite/diet-sprite@main three
 ```
 
 `three` is a peer dependency, 0.139 or later.

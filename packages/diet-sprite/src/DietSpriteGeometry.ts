@@ -1,69 +1,118 @@
-import { BufferAttribute, BufferGeometry, Texture } from "three";
-import { PolygonGenerator } from "./PolygonGenerator";
-import { fillBuffer } from "./utils";
+import { BufferGeometry, Texture } from "three";
+import { Options, PolygonGenerator } from "./PolygonGenerator";
+import { SpriteImage, toImage } from "./imageData";
+import { setGeometryFromPolygon } from "./utils";
 
-type Settings = {
-  threshold: number;
-  slices: [number, number];
-  indices: [number, number];
-  accumulateSprites?: boolean;
-};
+/**
+ * What a `DietSpriteGeometry` can be given: the settings of a convex polygon. All of them have a
+ * default, see `Settings`.
+ */
+export type DietSpriteOptions = Omit<
+  Options,
+  "algorithm" | "quads" | "quadSplit" | "quadShape" | "gridRows"
+>;
 
-const DEFAULT_SETTINGS: Settings = {
-  threshold: 0.01,
-  slices: [1, 1],
-  indices: [1, 1],
-};
-
+/**
+ * A convex polygon around the solid pixels of a sprite, with `vertices` vertices at most.
+ *
+ * It has `position`, `uv` and `normal` attributes and an index, and replaces a
+ * `PlaneGeometry(1, 1)`. `userData.areaReduction` is the share of the image, or of the cell of a
+ * flipbook, that it doesn't cover.
+ *
+ * ```ts
+ * new DietSpriteGeometry(texture);
+ * new DietSpriteGeometry(texture, { vertices: 6, padding: 1 });
+ * new DietSpriteGeometry(texture, { slices: [8, 8], indices: [2, 0] });
+ * ```
+ */
 export class DietSpriteGeometry extends BufferGeometry {
-  image: HTMLImageElement;
-  vertices: number = 8;
-  settings = DEFAULT_SETTINGS;
+  /** The image that the geometry is made from. */
+  image: SpriteImage;
+  /** The largest number of vertices of the polygon. `build()` reads it. */
+  vertices: number;
+  /** What the geometry was made with, apart from `vertices`. `build()` reads it. */
+  settings: Omit<DietSpriteOptions, "vertices">;
 
+  /**
+   * @param imageOrTexture A loaded image, a canvas, an `ImageBitmap`, or a texture that has one.
+   * It throws when there are no pixels to read yet
+   * @param options The settings of the polygon: `vertices` (8 by default), `threshold`, `filter`,
+   * `alphaColor`, `padding`, `stayInside`, and for a flipbook `slices`, `indices`,
+   * `accumulateSprites` and `coverNextFrame`
+   */
   constructor(
-    imageOrTexture: HTMLImageElement | Texture,
-    vertices = 8,
-    threshold = 0.01 as Settings["threshold"],
-    slices = [1, 1] as Settings["slices"],
-    indices = [0, 0] as Settings["indices"],
-    accumulateSprites = true as Settings["accumulateSprites"]
+    imageOrTexture: SpriteImage | Texture,
+    options?: DietSpriteOptions
+  );
+  /**
+   * @deprecated Give the settings as an object: `new DietSpriteGeometry(image, { vertices })`.
+   * This form keeps the default it always had for `accumulateSprites`, which is `true`: with
+   * `slices`, it makes one geometry that covers every frame.
+   */
+  constructor(
+    imageOrTexture: SpriteImage | Texture,
+    vertices: number,
+    threshold?: number,
+    slices?: [number, number],
+    indices?: [number, number],
+    accumulateSprites?: boolean,
+    stayInside?: boolean,
+    coverNextFrame?: boolean,
+    padding?: number
+  );
+  constructor(
+    imageOrTexture: SpriteImage | Texture,
+    options: DietSpriteOptions | number = {},
+    threshold?: number,
+    slices?: [number, number],
+    indices?: [number, number],
+    accumulateSprites = true,
+    stayInside?: boolean,
+    coverNextFrame?: boolean,
+    padding?: number
   ) {
     super();
 
-    this.vertices = vertices;
-    this.settings = {
-      ...this.settings,
-      threshold,
-      slices,
-      indices,
-      accumulateSprites,
-    };
+    this.image = toImage(imageOrTexture);
 
-    this.image =
-      "image" in imageOrTexture ? imageOrTexture.image : imageOrTexture;
+    // the arguments one after the other, as they were before there were this many
+    const { vertices = 8, ...settings }: DietSpriteOptions =
+      typeof options !== "object" || arguments.length > 2
+        ? withoutUndefined({
+            vertices: typeof options === "number" ? options : undefined,
+            threshold,
+            slices,
+            indices,
+            accumulateSprites,
+            stayInside,
+            coverNextFrame,
+            padding,
+          })
+        : options;
+
+    this.vertices = vertices;
+    this.settings = settings;
 
     this.build();
   }
 
+  /**
+   * Makes the attributes again from `image`, `vertices` and `settings`.
+   */
   build() {
-    const polygon = new PolygonGenerator(
-      this.image,
-      this.settings,
-      this.vertices
-    );
+    const polygon = new PolygonGenerator(this.image, {
+      ...this.settings,
+      vertices: this.vertices,
+      algorithm: "convex-hull",
+    });
 
-    const count = polygon.positions.length;
-
-    const indexBA = new BufferAttribute(polygon.index, 1);
-    const positionsBA = new BufferAttribute(polygon.positions, 3);
-    const normalBA = new BufferAttribute(fillBuffer(count, [0, 0, 1]), 3);
-    const uvBA = new BufferAttribute(polygon.uv, 2);
-
-    this.userData.reduction = polygon.data.areaReduction;
-
-    this.setIndex(indexBA);
-    this.setAttribute("position", positionsBA);
-    this.setAttribute("normal", normalBA);
-    this.setAttribute("uv", uvBA);
+    setGeometryFromPolygon(this, polygon);
   }
+}
+
+/** The settings that were given, without the ones that were left out. */
+function withoutUndefined<T extends object>(settings: T): Partial<T> {
+  return Object.fromEntries(
+    Object.entries(settings).filter(([, value]) => value !== undefined)
+  ) as Partial<T>;
 }

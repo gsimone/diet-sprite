@@ -1,519 +1,436 @@
-// @ts-ignore
-import earcut from "earcut";
-import { mapBuffer, get2DFromIndex } from "./maath-helpers";
+import type { Texture } from "three";
+import { Filter } from "./filters";
+import {
+  SpriteImage,
+  isStable,
+  readImageData,
+  sourceOf,
+  toImage,
+} from "./imageData";
+import {
+  addPixels,
+  bakeSprite,
+  beginSprite,
+  getSharedSpriteCuts,
+  getSpriteRows,
+  keepSprite,
+} from "./wasm";
 
-import { convexhull, simplifyConvexHull, calcPolygonArea } from "./geometry";
-import { Point } from ".";
-import { addAxis, createBufferFromListOfPoints, getNeighbours } from "./utils";
-import { checkPointAlpha } from "./filters";
+/**
+ * How the height is divided between the stacked quads:
+ * - `optimal` places the cuts where they give the smallest total area
+ * - `uniform` gives every quad the same height, over the height of the sprite
+ * - `grid` gives every frame of a flipbook quads on the same rows, of the same height: only
+ *   their width changes from a frame to the next. The rows are the ones of `gridRows`
+ * - `shared` gives every frame quads on the same rows as well, but cut where it makes the quads
+ *   of all the frames the smallest instead of at the same height
+ *
+ * On a single sprite, or with `accumulateSprites`, there is one geometry and nothing to share:
+ * `shared` is then `optimal`.
+ */
+export type QuadSplit = "optimal" | "uniform" | "grid" | "shared";
 
+/**
+ * The shape of each of the stacked quads:
+ * - `rectangle` its left and right sides are vertical, it is as wide as the sprite is at its
+ *   widest between its top and its bottom
+ * - `trapezoid` its left and right sides lean to follow the sprite. It has the same four
+ *   vertices and never leaves the image, and covers less of what is around the sprite
+ */
+export type QuadShape = "rectangle" | "trapezoid";
+
+/**
+ * The settings of a geometry. Every one of them has a default, so they are given as `Options`.
+ */
 export type Settings = {
+  /**
+   * The vertices of the polygon of the `convex-hull` algorithm, which doesn't have more than
+   * that. 8 by default. A polygon has at least 3: fewer are taken as 3, the triangle. The
+   * `stacked-quads` algorithm doesn't use it.
+   */
+  vertices: number;
+  /**
+   * Multiplies the area of the geometry in `data.areaReduction`, which becomes
+   * `1 - (1 - areaReduction) * scale`. The geometry itself is the same. 1 by default.
+   */
   scale: number;
+  /**
+   * A pixel is solid when what the filter measures in it, from 0 to 1, is over this.
+   * 0.01 by default: with the `alpha` filter, the pixels with an alpha of 1 or 2 out of 255
+   * are not solid, and the geometry can leave them out. With 0, every pixel that is not fully
+   * transparent is solid.
+   */
   threshold: number;
+  /**
+   * The cells of a flipbook, as `[columns, rows]`. `[1, 1]`, the default, is a single sprite.
+   */
   slices: [number, number];
+  /**
+   * The cell of the flipbook to make the geometry for, as `[column, row]` from the top left.
+   * With `accumulateSprites`, the cell that the uvs point to.
+   */
   indices: [number, number];
-  filter: (
-    threshold: number,
-    alphaColor?: [number, number, number]
-  ) => (...rgb: number[]) => boolean;
+  /**
+   * What is measured in a pixel to tell if it is solid: its `alpha`, its `luminance` or its `value`.
+   */
+  filter: Filter;
+  /**
+   * Makes one geometry that covers every frame of the flipbook, instead of the one of the cell
+   * in `indices`. Off by default.
+   */
   accumulateSprites?: boolean;
+  /**
+   * A color that is never solid, for images that use one instead of transparency. How close to
+   * it a pixel has to be is the threshold as well.
+   */
   alphaColor?: [number, number, number];
+  /**
+   * The number of pixels left around the solid pixels of the sprite, in every direction but never
+   * out of the image. A geometry that fits the solid pixels exactly cuts the soft edge that
+   * texture filtering and smaller mipmaps add around them once the sprite is drawn. 1 is enough
+   * for a sprite drawn at its own size. A sprite drawn much smaller needs at most about as many
+   * pixels as it is times smaller, and often fewer.
+   *
+   * It doesn't bring back the pixels that are under the `threshold`, which can be further from
+   * the solid pixels than the padding: to keep those, lower the `threshold`.
+   */
+  padding: number;
+  /**
+   * The shape of the generated geometry:
+   * - `convex-hull` a single convex polygon with the requested number of vertices
+   * - `stacked-quads` quads stacked on top of each other, each as wide as the sprite is there:
+   *   `quads` of them at most, cut as `quadSplit` says, with the shape of `quadShape`
+   */
+  algorithm: "convex-hull" | "stacked-quads";
+  /**
+   * Keeps the polygon of the `convex-hull` algorithm inside the image, or inside its slice of a
+   * flipbook, so that it can't show what is next to it. The polygon can be smaller without it when
+   * it has few vertices, which is only safe when there is nothing but transparency around the sprite.
+   * Triangles always go outside: with 3 vertices, the geometry is the smallest triangle that is
+   * found around the sprite.
+   */
+  stayInside: boolean;
+  /**
+   * The number of quads of the `stacked-quads` algorithm, which doesn't use the number of vertices.
+   * 8 by default. Not used when `gridRows` gives the rows of the cuts.
+   */
+  quads: number;
+  /**
+   * How the height of the sprite is divided between the quads of the `stacked-quads` algorithm.
+   */
+  quadSplit: QuadSplit;
+  /**
+   * The shape of the quads of the `stacked-quads` algorithm, rectangles unless asked otherwise.
+   */
+  quadShape: QuadShape;
+  /**
+   * The rows of the image, or of a slice of a flipbook, that the quads of the `grid` split are
+   * on:
+   *
+   * - `content`, the default: the rows that have solid pixels in at least one frame, shared
+   *   equally between the quads, so that no quad is spent on rows that are always empty. They
+   *   are the rows that `getSolidRows` gives.
+   * - `frame`: the whole height of the frame, whatever is in it.
+   * - Two rows `[top, bottom)`, shared equally between the quads.
+   * - More rows are the cuts themselves: the row where each quad starts, then the one where the
+   *   last ends. There is a quad between each row and the next whatever `quads` is, and they
+   *   don't have to be as tall as each other. The `shared` split does this with the rows that
+   *   `getSharedCuts` gives.
+   */
+  gridRows?: number[] | "content" | "frame";
+  /**
+   * Makes the geometry of a frame of a flipbook cover the frame that follows it as well, the
+   * first one following the last. A geometry that only fits its own frame cuts into the next one
+   * while the two are blended.
+   */
+  coverNextFrame: boolean;
 };
 
+/**
+ * The settings that are given: any of them, the others keep their default.
+ */
+export type Options = Partial<Settings>;
+
 const DEFAULT_SETTINGS: Settings = {
+  vertices: 8,
   threshold: 0.01,
   slices: [1, 1],
   indices: [0, 0],
   scale: 1,
-  filter: checkPointAlpha,
+  filter: "alpha",
   accumulateSprites: false,
+  algorithm: "convex-hull",
+  stayInside: true,
+  quads: 8,
+  quadSplit: "optimal",
+  quadShape: "rectangle",
+  coverNextFrame: false,
+  padding: 0,
 };
 
+/**
+ * Generates the buffers of a geometry around the solid pixels of an image.
+ *
+ * The pixels are read here, with a canvas. What is made of them is not: the geometry comes from
+ * the same Rust code as the command line tool, compiled to WebAssembly.
+ */
 export class PolygonGenerator {
-  points: Array<Point> = [];
-
+  /**
+   * `areaReduction` is the share of the image, or of the cell of a flipbook, that the geometry
+   * doesn't cover: 1 without solid pixels, under 0 for a geometry that is larger than the image.
+   */
   data: {
     areaReduction: number;
   } = {
     areaReduction: 0,
   };
 
-  debug = true;
-
+  /** Three vertices for every triangle, counter clockwise. */
   index: Uint32Array;
+  /** `x, y, z` for every vertex: `x` and `y` from -0.5 to 0.5 with `y` pointing up, `z` at 0. */
   positions: Float32Array;
+  /** `u, v` for every vertex, in the whole image, `v` pointing up. */
   uv: Float32Array;
 
   defaultSettings = DEFAULT_SETTINGS;
 
+  /** The settings that were used: the ones that were given, over the defaults. */
   settings: Settings;
 
+  /** The pixels that were read: the cell in `indices`, or every cell drawn on top of the others. */
   imageData: ImageData;
 
+  /** The vertices that were asked for: `settings.vertices`. */
+  vertices: number;
+
+  /**
+   * @param imageOrTexture A loaded image, a canvas, an `ImageBitmap`, or a texture that has
+   * one. Its pixels are read with a canvas. It throws when there are no pixels to read yet
+   * @param options What to make, see `Settings`. The defaults when left out
+   * @param vertices The former place of `options.vertices`, which it overrides when given
+   */
   constructor(
-    img: HTMLImageElement,
-    settings: Partial<Settings>,
-    public vertices: number
+    imageOrTexture: SpriteImage | Texture,
+    options: Options = {},
+    vertices?: number
   ) {
-    this.settings = { ...this.defaultSettings, ...settings };
+    const img = toImage(imageOrTexture);
 
-    const { slices, indices, accumulateSprites } = this.settings;
+    this.settings = { ...this.defaultSettings, ...options };
+    if (vertices !== undefined) this.settings.vertices = vertices;
+    this.vertices = this.settings.vertices;
 
-    // Calculate slice dimensions
-    const sliceWidth = img.width / slices[0];
-    const sliceHeight = img.height / slices[1];
+    const {
+      slices,
+      indices,
+      accumulateSprites,
+      filter,
+      threshold,
+      alphaColor,
+    } = this.settings;
 
-    const canvas = createCanvas("bvc-image", sliceWidth, sliceHeight);
-    this.imageData = accumulateSprites
-      ? getAccumulatedImageData(img, canvas, slices)
-      : getImageData(img, canvas, slices, indices);
+    const frames = slices[0] * slices[1];
+    const isQuads = this.settings.algorithm === "stacked-quads";
 
-    const points = this.getPoints(this.imageData);
+    // The rows that the frames share are worked out first: it reads every frame, and makes
+    // sprites of its own on the way.
+    const [quadSplit, gridRows] = isQuads
+      ? getSplit(img, this.settings)
+      : [this.settings.quadSplit as BakeSplit, undefined];
 
-    let convexHull = convexhull.makeHull(points);
+    let nextFrame: ImageData | undefined;
 
-    let simplified: Point[];
+    if (this.settings.coverNextFrame && !accumulateSprites && frames > 1) {
+      const next = (indices[1] * slices[0] + indices[0] + 1) % frames;
 
-    // Handle special case for triangle (3 vertices)
-    if (vertices === 3) {
-      // Find smallest enclosing circle of the convex hull and create circumscribed triangle
-      const circle = this.findSmallestEnclosingCircle(convexHull);
-      simplified = this.createCircumscribedTriangle(circle);
-    } else {
-      simplified = simplifyConvexHull(convexHull, vertices);
+      // read before the frame itself, which is then the one that stays cached
+      nextFrame = readImageData(img, slices, [
+        next % slices[0],
+        Math.floor(next / slices[0]),
+      ]);
     }
 
-    const normalized = simplified.map((p) => {
-      let np = normalizePositions(p, [sliceWidth, sliceHeight]);
+    this.imageData = readImageData(img, slices, indices, accumulateSprites);
 
-      /**
-       * @todo should this be optional?
-       */
-      np.y = -1 * np.y;
+    beginSprite(this.imageData.width, this.imageData.height);
+    addPixels(this.imageData, filter, threshold, alphaColor);
 
-      return np;
+    if (nextFrame) addPixels(nextFrame, filter, threshold, alphaColor);
+
+    const geometry = bakeSprite({
+      algorithm: this.settings.algorithm,
+      count: isQuads ? this.settings.quads : this.vertices,
+      quadSplit,
+      quadShape: this.settings.quadShape,
+      gridRows,
+      stayInside: this.settings.stayInside,
+      padding: this.settings.padding,
+      // positions are fractions of a slice, which is not always a whole number of pixels
+      frame: [img.width / slices[0], img.height / slices[1]],
+      slices,
+      indices,
     });
+
+    this.positions = geometry.positions;
+    this.uv = geometry.uv;
+    this.index = geometry.index;
 
     const { scale } = this.settings;
 
     this.data.areaReduction =
-      1 - (calcPolygonArea(simplified) / (sliceWidth * sliceHeight)) * scale;
+      scale === 1
+        ? geometry.areaReduction
+        : 1 - (1 - geometry.areaReduction) * scale;
+  }
+}
 
-    // make a buffer from the simplified points since earcut requires it
-    const positions = createBufferFromListOfPoints(normalized);
-    /**
-     * Use `earcut` to triangulate the points
-     * @see https://github.com/mapbox/earcut
-     **/
-    const index = earcut(positions, null, 2);
+type FlipbookSettings = Partial<
+  Pick<Settings, "slices" | "threshold" | "filter" | "alphaColor" | "padding">
+>;
 
-    // transform the buffer to 3d with 0 z [1, 2, ...] > [1, 2, 0, ...]
-    this.positions = addAxis(positions, 2, () => 0) as Float32Array;
-    this.index = Uint32Array.from(index);
+/** The splits that the Rust code knows: it is given the rows that are shared, it doesn't find them. */
+type BakeSplit = "optimal" | "uniform" | "grid";
 
-    /**
-     * @note that this calculate can be easily done in the material.
-     * Removing this step would be a non-significant speed improvement
-     */
-    this.uv = mapBuffer(positions.slice(0), 2, (v) => {
-      let x = v[0] + 0.5;
-      x =
-        x / this.settings.slices[0] +
-        (1 / this.settings.slices[0]) * this.settings.indices[0];
+/**
+ * The rows that were worked out for the frames of an image, for each set of settings they depend
+ * on. Every frame of a flipbook asks for the same ones, and finding them reads all the frames.
+ */
+const sharedRows = new WeakMap<
+  SpriteImage,
+  Map<string, number[] | undefined>
+>();
 
-      let y = v[1] + 0.5;
-      y =
-        y / this.settings.slices[1] +
-        1 -
-        (1 / this.settings.slices[1]) * (this.settings.indices[1] + 1);
+function remember(
+  img: SpriteImage,
+  key: unknown[],
+  find: () => number[] | undefined
+) {
+  // a canvas can be drawn on between two calls: its rows are found every time
+  if (!isStable(img)) return find();
 
-      return [x, y];
-    }) as Float32Array;
+  let rows = sharedRows.get(img);
+  if (!rows) sharedRows.set(img, (rows = new Map()));
+
+  const id = JSON.stringify([sourceOf(img), img.width, img.height, ...key]);
+  if (!rows.has(id)) rows.set(id, find());
+
+  return rows.get(id);
+}
+
+/**
+ * What the `quadSplit` and the `gridRows` of the settings come to for a sprite: the split to
+ * bake with, and the rows that go with it.
+ */
+function getSplit(
+  img: SpriteImage,
+  settings: Settings
+): [BakeSplit, number[] | undefined] {
+  const { quadSplit, gridRows, slices, accumulateSprites } = settings;
+  const flipbook = [
+    slices,
+    settings.threshold,
+    settings.filter,
+    settings.alphaColor,
+    settings.padding,
+  ];
+
+  if (quadSplit === "shared") {
+    // one geometry has nothing to share its cuts with
+    if (slices[0] * slices[1] < 2 || accumulateSprites)
+      return ["optimal", undefined];
+
+    const { quads, quadShape, coverNextFrame } = settings;
+
+    return [
+      "grid",
+      remember(
+        img,
+        ["shared", ...flipbook, quads, quadShape, coverNextFrame],
+        () => getSharedCuts(img, settings)
+      ),
+    ];
   }
 
-  /**
-   * Finds the smallest circle that encloses all given points using Welzl's algorithm.
-   *
-   * @param points Array of points to enclose
-   * @returns Circle defined by center point and radius
-   */
-  findSmallestEnclosingCircle(points: Point[]): {
-    center: Point;
-    radius: number;
-  } {
-    if (points.length === 0) {
-      return { center: { x: 0, y: 0 }, radius: 0 };
+  if (quadSplit !== "grid") return [quadSplit, undefined];
+  if (Array.isArray(gridRows)) return ["grid", gridRows];
+  if (gridRows === "frame") return ["grid", undefined];
+
+  return [
+    "grid",
+    remember(img, ["content", ...flipbook], () => getSolidRows(img, settings)),
+  ];
+}
+
+/**
+ * Makes a sprite of every frame of a flipbook, each read once, and tells when each is complete.
+ */
+function addFrames(
+  imageOrTexture: SpriteImage | Texture,
+  { slices, threshold, filter, alphaColor }: Settings,
+  onFrame?: () => void
+) {
+  const img = toImage(imageOrTexture);
+
+  for (let vi = 0; vi < slices[1]; vi++) {
+    for (let hi = 0; hi < slices[0]; hi++) {
+      const imageData = readImageData(img, slices, [hi, vi]);
+
+      if (vi === 0 && hi === 0) beginSprite(imageData.width, imageData.height);
+
+      addPixels(imageData, filter, threshold, alphaColor);
+      onFrame?.();
     }
-
-    // Shuffle points for better average-case performance
-    const shuffled = [...points].sort(() => Math.random() - 0.5);
-
-    return this.welzlHelper(shuffled, [], 0);
-  }
-
-  /**
-   * Recursive helper for Welzl's algorithm to find smallest enclosing circle.
-   */
-  private welzlHelper(
-    points: Point[],
-    boundary: Point[],
-    n: number
-  ): { center: Point; radius: number } {
-    // Base cases
-    if (n === points.length || boundary.length === 3) {
-      return this.makeCircleFromBoundary(boundary);
-    }
-
-    const p = points[n];
-    const circle = this.welzlHelper(points, boundary, n + 1);
-
-    // Check if point p is inside the circle
-    if (this.isInsideCircle(p, circle)) {
-      return circle;
-    }
-
-    // Point is outside, must be on the boundary
-    return this.welzlHelper(points, [...boundary, p], n + 1);
-  }
-
-  /**
-   * Creates the smallest circle from 1-3 boundary points.
-   */
-  private makeCircleFromBoundary(boundary: Point[]): {
-    center: Point;
-    radius: number;
-  } {
-    if (boundary.length === 0) {
-      return { center: { x: 0, y: 0 }, radius: 0 };
-    }
-
-    if (boundary.length === 1) {
-      return { center: boundary[0], radius: 0 };
-    }
-
-    if (boundary.length === 2) {
-      // Circle from diameter
-      const center = {
-        x: (boundary[0].x + boundary[1].x) / 2,
-        y: (boundary[0].y + boundary[1].y) / 2,
-      };
-      const radius = this.distance(boundary[0], boundary[1]) / 2;
-      return { center, radius };
-    }
-
-    // boundary.length === 3
-    // Find circumcircle of triangle
-    return this.circumcircle(boundary[0], boundary[1], boundary[2]);
-  }
-
-  /**
-   * Calculates the circumcircle of a triangle defined by three points.
-   */
-  private circumcircle(
-    a: Point,
-    b: Point,
-    c: Point
-  ): { center: Point; radius: number } {
-    const ax = a.x,
-      ay = a.y;
-    const bx = b.x,
-      by = b.y;
-    const cx = c.x,
-      cy = c.y;
-
-    const d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
-
-    if (Math.abs(d) < 1e-10) {
-      // Points are collinear, return circle from two farthest points
-      const dab = this.distance(a, b);
-      const dbc = this.distance(b, c);
-      const dca = this.distance(c, a);
-
-      if (dab >= dbc && dab >= dca) {
-        return this.makeCircleFromBoundary([a, b]);
-      } else if (dbc >= dca) {
-        return this.makeCircleFromBoundary([b, c]);
-      } else {
-        return this.makeCircleFromBoundary([c, a]);
-      }
-    }
-
-    const ux =
-      ((ax * ax + ay * ay) * (by - cy) +
-        (bx * bx + by * by) * (cy - ay) +
-        (cx * cx + cy * cy) * (ay - by)) /
-      d;
-    const uy =
-      ((ax * ax + ay * ay) * (cx - bx) +
-        (bx * bx + by * by) * (ax - cx) +
-        (cx * cx + cy * cy) * (bx - ax)) /
-      d;
-
-    const center = { x: ux, y: uy };
-    const radius = this.distance(center, a);
-
-    return { center, radius };
-  }
-
-  /**
-   * Checks if a point is inside or on the boundary of a circle.
-   */
-  private isInsideCircle(
-    p: Point,
-    circle: { center: Point; radius: number }
-  ): boolean {
-    const dist = this.distance(p, circle.center);
-    return dist <= circle.radius + 1e-10; // Small epsilon for floating point comparison
-  }
-
-  /**
-   * Calculates Euclidean distance between two points.
-   */
-  private distance(a: Point, b: Point): number {
-    const dx = a.x - b.x;
-    const dy = a.y - b.y;
-    return Math.sqrt(dx * dx + dy * dy);
-  }
-
-  /**
-   * Creates an equilateral triangle that circumscribes the given circle.
-   * The triangle's incircle will be the given circle.
-   *
-   * @param circle The circle to circumscribe
-   * @returns Array of 3 points forming the triangle vertices
-   */
-  createCircumscribedTriangle(circle: {
-    center: Point;
-    radius: number;
-  }): Point[] {
-    const { center, radius } = circle;
-
-    // For an equilateral triangle with incircle radius r,
-    // the circumradius R = 2r (distance from center to vertex)
-    const R = 2 * radius;
-
-    // Create three vertices of an equilateral triangle
-    // oriented with one vertex pointing up
-    const vertices: Point[] = [];
-
-    for (let i = 0; i < 3; i++) {
-      // Angle for each vertex (120 degrees apart, starting at -90 degrees for top vertex)
-      const angle = -Math.PI / 2 + (i * 2 * Math.PI) / 3;
-
-      vertices.push({
-        x: center.x + R * Math.cos(angle),
-        y: center.y + R * Math.sin(angle),
-      });
-    }
-
-    return vertices;
-  }
-
-  /**
-   * Iterates over the image and returns an array of points that are over the alpha threshold.
-   * It reduces the number of returned points by excluding points that are surrounded by solid pixels.
-   *
-   * @param imageData ImageData object containing the pixel data to process
-   * @returns
-   */
-  getPoints(imageData: ImageData): Point[] {
-    const data = imageData.data;
-
-    const points = [];
-
-    const filterFn = this.settings.filter(
-      this.settings.threshold,
-      this.settings.alphaColor
-    );
-
-    const checkNeighbours = (index: number | null) =>
-      index !== null &&
-      filterFn(
-        data[index * 4],
-        data[index * 4 + 1],
-        data[index * 4 + 2],
-        data[index * 4 + 3]
-      );
-
-    for (let i = 0; i < data.length; i += 4) {
-      const isValidPoint = filterFn(
-        data[i + 0],
-        data[i + 1],
-        data[i + 2],
-        data[i + 3]
-      );
-
-      if (isValidPoint) {
-        /**
-         * This drastically reduces the total amount of points that will be included in the hull calculation
-         * at the cost of checking each neighbour (4) for each valid sample.
-         **/
-        const neighbours = getNeighbours(i, imageData.width, imageData.height);
-
-        // if neighbour are all valid, never add point
-        if (neighbours.every(checkNeighbours)) {
-          continue;
-        }
-
-        const [x, y] = get2DFromIndex(i / 4, imageData.width);
-
-        points.push({ x, y });
-      }
-    }
-
-    return points;
   }
 }
 
 /**
- * Extracts ImageData from an image element based on slice configuration.
+ * The rows [top, bottom) of the frames of a flipbook that have solid pixels in at least one of
+ * them, undefined when none has any. Given as the `gridRows` of every frame, the quads of the
+ * `grid` split are still the same from a frame to the next, without any of them being spent on
+ * rows that are always empty.
  *
- * @param img The image element to extract data from
- * @param canvas The canvas element to use for drawing (sized for a single slice)
- * @param slices The number of horizontal and vertical slices [horizontal, vertical]
- * @param indices The indices of the slice to extract [horizontal, vertical]
- * @returns ImageData for the specified slice
+ * Every frame is read once, so this is to be called once for a flipbook and not once per frame.
+ * The `padding` given to the geometries has to be given here as well, for the rows to include it.
  */
-const getImageData = (
-  img: HTMLImageElement,
-  canvas: HTMLCanvasElement,
-  slices: [number, number],
-  indices: [number, number]
-): ImageData => {
-  const ctx = canvas.getContext("2d")!;
+export function getSolidRows(
+  img: SpriteImage | Texture,
+  settings: FlipbookSettings = {}
+): [number, number] | undefined {
+  const all = { ...DEFAULT_SETTINGS, ...settings };
 
-  /**
-   * Indices
-   */
-  const [hi, vi] = indices;
+  // one sprite made of every frame
+  addFrames(img, all);
 
-  /**
-   * Number of slices
-   */
-  const [hs, vs] = slices;
+  return getSpriteRows(all.padding);
+}
 
-  /**
-   * Size of a single slice in the source image
-   */
-  const sliceWidth = img.width / hs;
-  const sliceHeight = img.height / vs;
+/**
+ * The rows where to cut every frame of a flipbook in `quads` stacked quads, for the quads of all
+ * the frames to be the smallest: one more row than there are quads, from the first row that has
+ * solid pixels in any frame to the last. Given as the `gridRows` of every frame, with the `grid`
+ * split, every frame has its quads on the same rows as `getSolidRows` gives them, but the cuts are
+ * where the sprites get wider or narrower instead of at equal heights.
+ *
+ * Every frame is read once, so this is to be called once for a flipbook and not once per frame.
+ * The `quads`, `quadShape`, `padding` and `coverNextFrame` given to the geometries have to be
+ * given here as well, for the rows to be the best ones for them. When there are fewer rows with
+ * solid pixels than quads, or none, some of the rows are the same and the quads between them
+ * have no height.
+ */
+export function getSharedCuts(
+  img: SpriteImage | Texture,
+  settings: FlipbookSettings &
+    Partial<Pick<Settings, "quads" | "quadShape" | "coverNextFrame">> = {}
+): number[] {
+  const all = { ...DEFAULT_SETTINGS, ...settings };
 
-  // Draw only the specific slice to the canvas
-  ctx.drawImage(
-    img,
-    sliceWidth * hi,
-    sliceHeight * vi,
-    sliceWidth,
-    sliceHeight, // source rect
-    0,
-    0,
-    canvas.width,
-    canvas.height // destination rect (full canvas)
+  // a sprite for each frame
+  addFrames(img, all, keepSprite);
+
+  return getSharedSpriteCuts(
+    all.quads,
+    all.quadShape,
+    all.padding,
+    all.coverNextFrame
   );
-
-  // Get image data for the entire canvas (which contains only one slice)
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  return imageData;
-};
-
-/**
- * Extracts ImageData by drawing all sprite slices on the canvas at once.
- * This creates an accumulated view of all sprites in the sprite sheet.
- * The canvas is sized for a single slice, and all slices are drawn on top of each other.
- *
- * @param img The image element to extract data from
- * @param canvas The canvas element to use for drawing (sized for a single slice)
- * @param slices The number of horizontal and vertical slices [horizontal, vertical]
- * @returns ImageData containing all sprites drawn together
- */
-const getAccumulatedImageData = (
-  img: HTMLImageElement,
-  canvas: HTMLCanvasElement,
-  slices: [number, number]
-): ImageData => {
-  const ctx = canvas.getContext("2d")!;
-
-  // Clear the canvas
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-  /**
-   * Number of slices
-   */
-  const [hs, vs] = slices;
-
-  /**
-   * Size of a single slice in the source image
-   */
-  const sliceWidth = img.width / hs;
-  const sliceHeight = img.height / vs;
-
-  // Draw all sprites on top of each other at canvas size (which is one slice size)
-  for (let vi = 0; vi < vs; vi++) {
-    for (let hi = 0; hi < hs; hi++) {
-      // Source coordinates (from the original image)
-      const sx = hi * sliceWidth;
-      const sy = vi * sliceHeight;
-
-      // Destination: all sprites drawn at (0,0) at canvas size (one slice)
-      ctx.drawImage(
-        img,
-        sx,
-        sy,
-        sliceWidth,
-        sliceHeight, // source rect
-        0,
-        0,
-        canvas.width,
-        canvas.height // destination rect (full canvas = one slice)
-      );
-    }
-  }
-
-  // Get the full canvas imageData (which is one slice with all sprites accumulated)
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  return imageData;
-};
-
-/**
- * Copies ImageData to a canvas element, adjusting canvas size if needed.
- *
- * @param imageData The ImageData to copy to the canvas
- * @param canvas The target canvas element
- */
-const _copyImageDataToCanvas = (
-  imageData: ImageData,
-  canvas: HTMLCanvasElement
-): void => {
-  // Resize canvas to match imageData dimensions
-  canvas.width = imageData.width;
-  canvas.height = imageData.height;
-
-  const ctx = canvas.getContext("2d")!;
-  ctx.putImageData(imageData, 0, 0);
-};
-
-/**
- * Creates and returns an html canvas element.
- * Doesn't attach it to the body.
- */
-const createCanvas = (id = "debug-canvas", width: number, height: number) => {
-  const canvas =
-    (document.querySelector(`#${id}`) as HTMLCanvasElement) ||
-    document.createElement("canvas");
-
-  canvas.id = id;
-
-  canvas.width = width;
-  canvas.height = height;
-
-  canvas.id = id;
-
-  return canvas;
-};
-
-const normalizePositions = (p: Point, sliceSize: number[]) => {
-  return {
-    x: (p.x - sliceSize[0] / 2) / sliceSize[0],
-    y: (p.y - sliceSize[1] / 2) / sliceSize[1],
-  };
-};
+}

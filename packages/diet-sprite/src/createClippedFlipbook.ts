@@ -8,6 +8,7 @@ import {
 import { addAxis } from "./utils";
 
 import { DietSpriteGeometry } from "./DietSpriteGeometry";
+import { SpriteImage } from "./imageData";
 
 type FlipbookData = [
   /**
@@ -24,7 +25,7 @@ type FlipbookData = [
  * @deprecated This function will be removed in a future version. Use DietSpriteGeometry instead.
  */
 export function createClippedFlipbook(
-  imageOrTexture: HTMLImageElement | Texture,
+  imageOrTexture: SpriteImage | Texture,
   vertices: number,
   threshold: number,
   slices: [number, number]

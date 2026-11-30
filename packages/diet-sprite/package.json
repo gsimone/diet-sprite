@@ -2,6 +2,11 @@
   "name": "diet-sprite",
   "version": "0.0.1",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gsimone/diet-sprite.git",
+    "directory": "packages/diet-sprite"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -25,13 +30,11 @@
   ],
   "scripts": {
     "build": "tsdown && tsc --project tsconfig.build.json",
-    "dev": "tsdown --watch & tsc --project tsconfig.build.json --watch --preserveWatchOutput"
+    "dev": "tsdown --watch & tsc --project tsconfig.build.json --watch --preserveWatchOutput",
+    "build:wasm": "node scripts/build-wasm.mjs"
   },
   "peerDependencies": {
-    "three": "^0.139.2"
-  },
-  "dependencies": {
-    "earcut": "^2.2.3"
+    "three": ">=0.139.0"
   },
   "devDependencies": {
     "tsdown": "^0.2.0",

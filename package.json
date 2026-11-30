@@ -10,8 +10,6 @@
     "app"
   ],
   "scripts": {
-    "ci": "manypkg check && pnpm build",
-    "release": "pnpm ci && changeset publish --access public",
     "build": "turbo build",
     "dev": "pnpm --filter diet-sprite dev & pnpm --filter demo dev",
     "demo": "cd app && pnpm dev",
@@ -23,8 +21,6 @@
     "@babel/preset-env": "^7.16.11",
     "@babel/preset-react": "^7.16.7",
     "@babel/preset-typescript": "^7.16.7",
-    "@changesets/cli": "^2.22.0",
-    "@manypkg/cli": "^0.19.1",
     "@types/jest": "^27.4.1",
     "@types/three": "^0.139.0",
     "babel-jest": "^27.5.1",
@@ -40,6 +36,12 @@
     "packages/**/src/*.{ts,tsx,css,md}": "prettier --write"
   },
   "devDependencies": {
+    "pkg-pr-new": "^0.0.95",
     "turbo": "latest"
+  },
+  "pnpm": {
+    "overrides": {
+      "rolldown": "1.0.0-beta.13-commit.024b632"
+    }
   }
 }

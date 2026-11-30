@@ -10,7 +10,6 @@ export default defineConfig({
   clean: true,
   external: [
     'three',
-    'earcut',
   ],
   watch: process.argv.includes('--watch'),
 })

@@ -1,6 +1,9 @@
-import { Point } from ".";
-import { mapBuffer } from "./maath-helpers";
+import { BufferAttribute, BufferGeometry } from "three";
+import type { PolygonGenerator } from "./PolygonGenerator";
 
+/**
+ * A buffer of `count` numbers, filled with a point of three numbers for every vertex.
+ */
 export function fillBuffer(count: number, point: number[]): Float32Array {
   const buffer = new Float32Array(count);
 
@@ -13,6 +16,9 @@ export function fillBuffer(count: number, point: number[]): Float32Array {
   return buffer;
 }
 
+/**
+ * Adds a number to every item of a buffer whose items have `size` numbers, 2 or 3.
+ */
 export function addAxis(
   buffer: Float32Array,
   size: number,
@@ -40,77 +46,26 @@ export function addAxis(
   return newBuffer;
 }
 
-export function createBufferFromListOfPoints(points: Point[]) {
-  const buffer = new Float32Array(points.length * 2);
-
-  for (let i = 0; i < points.length; i++) {
-    buffer[i * 2] = points[i].x;
-    buffer[i * 2 + 1] = points[i].y;
-  }
-
-  return buffer;
-}
-
-export function getUVsFromPositions(
-  positions: Float32Array,
-  horizontalSlices: number,
-  verticalSlices: number,
-  horizontalIndex: number,
-  verticalIndex: number
-) {
-  const uv = mapBuffer(positions.slice(0), 2, (v) => {
-    let x = v[0] + 0.5;
-    x = x / horizontalSlices + (1 / horizontalSlices) * horizontalIndex;
-
-    let y = v[1] + 0.5;
-    y = y / verticalSlices + 1 - (1 / verticalSlices) * (verticalIndex + 1);
-
-    return [x, y];
-  }) as Float32Array;
-
-  return uv;
-}
-
 /**
- * @param i
- * @param width
- * @param height
- * @returns array of neighbouring points indices
+ * Fills a geometry with the attributes generated for a sprite.
  */
-export function getNeighbours(i: number, width: number, height: number) {
-  const neighbours = [];
+export function setGeometryFromPolygon(
+  geometry: BufferGeometry,
+  polygon: PolygonGenerator
+) {
+  const count = polygon.positions.length;
 
-  const x = (i % (width * 4)) / 4;
-  const y = Math.floor(i / (width * 4));
+  const indexBA = new BufferAttribute(polygon.index, 1);
+  const positionsBA = new BufferAttribute(polygon.positions, 3);
+  const normalBA = new BufferAttribute(fillBuffer(count, [0, 0, 1]), 3);
+  const uvBA = new BufferAttribute(polygon.uv, 2);
 
-  const top = y - 1;
-  const bottom = y + 1;
-  const left = x - 1;
-  const right = x + 1;
+  // `reduction` is the name it had first
+  geometry.userData.areaReduction = polygon.data.areaReduction;
+  geometry.userData.reduction = polygon.data.areaReduction;
 
-  if (top >= 0) {
-    neighbours.push(top * width + x);
-  } else {
-    neighbours.push(null);
-  }
-
-  if (bottom < height) {
-    neighbours.push(bottom * width + x);
-  } else {
-    neighbours.push(null);
-  }
-
-  if (left >= 0) {
-    neighbours.push(y * width + left);
-  } else {
-    neighbours.push(null);
-  }
-
-  if (right < width) {
-    neighbours.push(y * width + right);
-  } else {
-    neighbours.push(null);
-  }
-
-  return neighbours;
+  geometry.setIndex(indexBA);
+  geometry.setAttribute("position", positionsBA);
+  geometry.setAttribute("normal", normalBA);
+  geometry.setAttribute("uv", uvBA);
 }

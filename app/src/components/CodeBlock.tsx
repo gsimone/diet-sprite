@@ -2,6 +2,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { PolygonGenerator } from "diet-sprite";
 import { useMemo, useEffect, useRef } from "react";
 import beautify from "js-beautify";
+import { DemoSettings, toCommand, toLibraryCode } from "../settings";
 
 declare global {
   interface Window {
@@ -12,10 +13,17 @@ declare global {
 interface CodeBlockProps {
   isOpen: boolean;
   polygon: PolygonGenerator;
+  /** The settings that the geometry was made with */
+  settings: DemoSettings;
   onClose: () => void;
 }
 
-export function CodeBlock({ isOpen, polygon, onClose }: CodeBlockProps) {
+export function CodeBlock({
+  isOpen,
+  polygon,
+  settings,
+  onClose,
+}: CodeBlockProps) {
   const codeRef = useRef<HTMLElement>(null);
 
   const codeContent = useMemo(() => {
@@ -25,7 +33,35 @@ export function CodeBlock({ isOpen, polygon, onClose }: CodeBlockProps) {
     const indices = Array.from(polygon.index);
     const uvs = Array.from(polygon.uv);
 
-    const rawCode = `// Generated geometry arrays
+    // the command on lines that fit the panel, each option whole
+    const command = toCommand(settings)
+      .split(/ (?=--)/)
+      .reduce<string[]>((lines, option) => {
+        const last = lines[lines.length - 1];
+        if (last !== undefined && (last + " " + option).length <= 70) {
+          lines[lines.length - 1] = last + " " + option;
+        } else {
+          lines.push(option);
+        }
+        return lines;
+      }, [])
+      .map(
+        (line, i, lines) =>
+          `// ${i ? "  " : ""}${line}${i < lines.length - 1 ? " \\" : ""}`
+      )
+      .join("\n");
+
+    const rawCode = `// Offline, with the command line
+${command}
+
+// In the browser, with the library
+${toLibraryCode(settings)}
+
+// Or the arrays of the geometry as it is now${
+      settings.gridSize > 1 && settings.covers !== "all"
+        ? ", for the first frame"
+        : ""
+    }
 const positions = new Float32Array([
 ${positions.join(", ")}]);
 
@@ -48,7 +84,7 @@ geometry.computeVertexNormals();`;
       break_chained_methods: false,
       wrap_line_length: 80,
     });
-  }, [isOpen, polygon]);
+  }, [isOpen, polygon, settings]);
 
   useEffect(() => {
     if (isOpen && codeRef.current && window.Prism) {
@@ -125,7 +161,8 @@ geometry.computeVertexNormals();`;
               `,
                 }}
               />
-              <pre className="text-[8px] font-mono leading-relaxed bg-transparent! m-0! p-0!">
+              {/* overflow-visible!: the theme of Prism makes the pre a scroller of its own, inside this one */}
+              <pre className="text-[8px] font-mono leading-relaxed bg-transparent! m-0! p-0! overflow-visible!">
                 <code
                   ref={codeRef}
                   className="language-typescript"

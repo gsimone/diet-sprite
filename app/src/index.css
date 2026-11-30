@@ -13,3 +13,20 @@ code {
   font-family: source-code-pro, Menlo, Monaco, Consolas, "Courier New",
     monospace;
 }
+
+/* a scrollbar that belongs on the dark background, in place of the light one of the system */
+.dark-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(255 255 255 / 0.15) transparent;
+}
+
+/* the list of examples fades out before it gets under the logo and the footer, which stay in place */
+.fade-under-chrome {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 105px,
+    black 150px,
+    black calc(100% - 100px),
+    transparent calc(100% - 62px)
+  );
+}

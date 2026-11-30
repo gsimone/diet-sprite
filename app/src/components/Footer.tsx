@@ -3,20 +3,23 @@ import { PolygonGenerator } from "diet-sprite";
 
 interface FooterProps {
   isDragActive: boolean;
-  uploadedImage: string | null;
+  /** An example or an image is open, in place of the list of examples */
+  isOpen: boolean;
   polygon: PolygonGenerator | null;
   onBackToExamples: () => void;
   onDownload: () => void;
   onShowCode: () => void;
+  onShowAgentPrompt: () => void;
 }
 
 export function Footer({
   isDragActive,
-  uploadedImage,
+  isOpen,
   polygon,
   onBackToExamples,
   onDownload,
   onShowCode,
+  onShowAgentPrompt,
 }: FooterProps) {
   return (
     <div
@@ -29,7 +32,7 @@ export function Footer({
       <div className="text-white text-[11px]">@ggsimm</div>
 
       <div className="text-white text-[11px] flex gap-4 items-center z-10">
-        {uploadedImage && (
+        {isOpen && (
           <span
             className="cursor-pointer hover:text-[rgb(255,26,125)] transition-colors"
             onClick={onBackToExamples}
@@ -37,7 +40,7 @@ export function Footer({
             ← Back to examples
           </span>
         )}
-        {uploadedImage && polygon && (
+        {isOpen && polygon && (
           <>
             <span
               className="cursor-pointer hover:text-[rgb(255,26,125)] transition-colors"
@@ -53,11 +56,22 @@ export function Footer({
             </span>
           </>
         )}
-        {!uploadedImage && (
-          <span>Click on an example or drag and drop an image to generate.</span>
+        {!isOpen && (
+          <span>
+            Click on an example or drag and drop an image to generate.
+          </span>
         )}
+        <span
+          className="cursor-pointer hover:text-[rgb(255,26,125)] transition-colors"
+          onClick={(event) => {
+            // not a click on the page behind, which opens the file picker
+            event.stopPropagation();
+            onShowAgentPrompt();
+          }}
+        >
+          [ For your agent ]
+        </span>
       </div>
     </div>
   );
 }
-

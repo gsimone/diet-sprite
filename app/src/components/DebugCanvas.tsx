@@ -1,44 +1,48 @@
-import { useEffect, useRef, useState, useMemo } from "react";
+import { useEffect, useRef, useState } from "react";
 import { PolygonGenerator } from "diet-sprite";
 import NumberFlow from "@number-flow/react";
 import { cx } from "class-variance-authority";
 
-import defaultDepthImage from "../../assets/depth_1.png";
+import defaultImage from "../../assets/cloud.png";
 import { DEFAULT_FPS } from "../constants";
+import { DEFAULT_SETTINGS, DemoSettings, createBaker } from "../settings";
 
-// Constants to prevent creating new array references on every render
-const DEFAULT_GRID_SIZE = 256;
-const DEFAULT_INDICES: [number, number] = [0, 0];
+/** The most frames that are baked to tell the area and the time of a flipbook. */
+const MAX_MEASURED_FRAMES = 256;
 
 interface DebugCanvasProps {
-  numberOfVertices?: number;
-  threshold?: number;
-  gridSize?: number;
-  indices?: [number, number];
-  accumulateSprites?: boolean;
+  /** What to generate. Keep the same object between renders, a new one generates again. */
+  settings?: DemoSettings;
   imageSrc?: string;
   animate?: boolean;
   size?: number;
   fps?: number;
-  onPolygonGenerated?: (polygon: PolygonGenerator) => void;
+  /** Called with the geometry of the first frame, and the settings it was made with */
+  onPolygonGenerated?: (
+    polygon: PolygonGenerator,
+    settings: DemoSettings
+  ) => void;
   showBackgroundNumber?: boolean;
-  alphaColor?: [number, number, number];
+  /** A name for what the canvas shows, over its numbers */
+  label?: string;
   onClick?: () => void;
 }
 
+/** The frames to measure: all of them, or as many as allowed, evenly spread. */
+function framesToMeasure(count: number) {
+  const length = Math.min(count, MAX_MEASURED_FRAMES);
+  return Array.from({ length }, (_, i) => Math.floor((i * count) / length));
+}
+
 export function DebugCanvas({
-  numberOfVertices = 6,
-  threshold = 0.5,
-  gridSize = DEFAULT_GRID_SIZE,
-  indices = DEFAULT_INDICES,
-  accumulateSprites = true,
-  imageSrc = defaultDepthImage,
+  settings = DEFAULT_SETTINGS,
+  imageSrc = defaultImage,
   animate = false,
   size = 256,
   fps = DEFAULT_FPS,
   onPolygonGenerated,
   showBackgroundNumber = false,
-  alphaColor,
+  label,
   onClick,
 }: DebugCanvasProps) {
   const [debugCanvas, setDebugCanvas] = useState<HTMLCanvasElement | null>(
@@ -50,12 +54,8 @@ export function DebugCanvas({
   const generationTimeRef = useRef<HTMLDivElement>(null);
   const animationFrameRef = useRef<number | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
-
-  // Memoize slices calculation - only recalculates when gridSize changes
-  const slices = useMemo<[number, number]>(() => {
-    const gridDimension = Math.sqrt(gridSize);
-    return [gridDimension, gridDimension];
-  }, [gridSize]);
+  const onPolygonGeneratedRef = useRef(onPolygonGenerated);
+  onPolygonGeneratedRef.current = onPolygonGenerated;
 
   // Measure container size
   useEffect(() => {
@@ -81,7 +81,7 @@ export function DebugCanvas({
   // Clear canvas immediately when it's set to prevent showing old content
   useEffect(() => {
     if (!debugCanvas) return;
-    
+
     // Set dimensions to 0 initially to ensure it's cleared
     debugCanvas.width = 0;
     debugCanvas.height = 0;
@@ -92,15 +92,18 @@ export function DebugCanvas({
 
     // If image is already loaded and imageSrc hasn't changed, reuse it
     const cachedImage = imageRef.current;
-    const shouldReuseImage = cachedImage && cachedImage.src === imageSrc && cachedImage.complete;
-    
+    const shouldReuseImage =
+      cachedImage && cachedImage.src === imageSrc && cachedImage.complete;
+
     const image = shouldReuseImage ? cachedImage : new Image();
-    
+
     if (!shouldReuseImage) {
       image.src = imageSrc;
     }
-    
-    const generatePolygon = async () => {
+
+    let cancelled = false;
+
+    const generate = async () => {
       // Set canvas dimensions immediately to clear old content
       // Setting width/height automatically clears the canvas
       const baseSize = containerSize / 2;
@@ -119,143 +122,45 @@ export function DebugCanvas({
       const ctx = debugCanvas.getContext("2d");
       if (!ctx) return;
 
+      // Bake the frames that are measured. A flipbook of up to 256 frames is baked whole here,
+      // a longer one bakes the rest of its frames as they come up.
       const t0 = performance.now();
 
-      const polygon = new PolygonGenerator(
-        image,
-        {
-          threshold,
-          slices,
-          indices,
-          accumulateSprites,
-          ...(alphaColor ? { alphaColor } : {}),
-        },
-        numberOfVertices
-      );
+      const baker = createBaker(image, settings);
+      const measured = framesToMeasure(baker.count);
 
-      const t1 = performance.now();
-
-      const dt = t1 - t0;
-
-      console.log("took ", dt, "ms");
-
-      // Notify parent component that polygon was generated
-      if (onPolygonGenerated) {
-        onPolygonGenerated(polygon);
+      let area = 0;
+      let vertices = 0;
+      for (const frame of measured) {
+        const polygon = baker.bake(frame);
+        area += polygon.data.areaReduction;
+        vertices += polygon.positions.length / 3;
       }
 
+      const dt = performance.now() - t0;
+
+      area /= measured.length;
+      vertices = Math.round(vertices / measured.length);
+
+      onPolygonGeneratedRef.current?.(baker.bake(0), settings);
+
+      setAreaReduction(area * 100);
+
+      const time = `${dt.toFixed(dt < 10 ? 2 : 1)}ms`;
+      generationTimeRef.current!.textContent =
+        baker.count === 1
+          ? `${vertices} vertices · generated in ${time}`
+          : measured.length === baker.count
+          ? `${baker.count} frames × ${vertices} vertices · generated in ${time}`
+          : `${baker.count} frames × ${vertices} vertices · ${measured.length} generated in ${time}`;
+
       // Calculate actual sprite dimensions to get correct aspect ratio
-      const [cols, rows] = slices;
+      const [cols, rows] = baker.slices;
       const spriteWidth = image.width / cols;
       const spriteHeight = image.height / rows;
       const spriteAspect = spriteWidth / spriteHeight;
 
-      // Helper function to draw polygon
-      const drawPolygon = () => {
-        // Adjust content dimensions to maintain correct aspect ratio of the sprite
-        let actualContentWidth = contentWidth;
-        let actualContentHeight = contentHeight;
-        let offsetX = paddingX;
-        let offsetY = paddingY;
-
-        if (spriteAspect > 1) {
-          // Wider than tall
-          actualContentHeight = contentWidth / spriteAspect;
-          offsetY = paddingY + (contentHeight - actualContentHeight) / 2;
-        } else {
-          // Taller than wide
-          actualContentWidth = contentHeight * spriteAspect;
-          offsetX = paddingX + (contentWidth - actualContentWidth) / 2;
-        }
-
-        // Positions are normalized [-0.5, 0.5], need to transform to canvas space with offset
-        const toCanvasX = (x: number) => (x + 0.5) * actualContentWidth + offsetX;
-        const toCanvasY = (y: number) => (0.5 - y) * actualContentHeight + offsetY; // flip Y
-
-        // Draw white rectangle representing the original sprite quad
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
-        ctx.lineWidth = 1 * scale * dpr;
-        ctx.setLineDash([3 * scale * dpr, 3 * scale * dpr]);
-        ctx.strokeRect(
-          toCanvasX(-0.5),
-          toCanvasY(0.5),
-          actualContentWidth,
-          actualContentHeight
-        );
-
-        // Build edge map to identify inner vs outer edges
-        const edgeMap = new Map<string, number>();
-
-        for (let i = 0; i < polygon.index.length; i += 3) {
-          const v0 = polygon.index[i];
-          const v1 = polygon.index[i + 1];
-          const v2 = polygon.index[i + 2];
-
-          // Add each edge (sorted to ensure consistency)
-          const edges = [
-            [v0, v1].sort((a, b) => a - b).join(","),
-            [v1, v2].sort((a, b) => a - b).join(","),
-            [v2, v0].sort((a, b) => a - b).join(","),
-          ];
-
-          edges.forEach((edge) => {
-            edgeMap.set(edge, (edgeMap.get(edge) || 0) + 1);
-          });
-        }
-
-        // Draw edges with dashed style for inner edges
-        ctx.strokeStyle = "rgb(255, 26, 125)";
-        ctx.lineWidth = 1 * scale * dpr;
-
-        const drawnEdges = new Set<string>();
-
-        for (let i = 0; i < polygon.index.length; i += 3) {
-          const v0 = polygon.index[i];
-          const v1 = polygon.index[i + 1];
-          const v2 = polygon.index[i + 2];
-
-          const edges = [
-            { verts: [v0, v1], key: [v0, v1].sort((a, b) => a - b).join(",") },
-            { verts: [v1, v2], key: [v1, v2].sort((a, b) => a - b).join(",") },
-            { verts: [v2, v0], key: [v2, v0].sort((a, b) => a - b).join(",") },
-          ];
-
-          edges.forEach(({ verts, key }) => {
-            if (drawnEdges.has(key)) return;
-            drawnEdges.add(key);
-
-            const isInner = (edgeMap.get(key) || 0) > 1;
-
-            // Set dash style
-            ctx.setLineDash(isInner ? [3 * scale * dpr, 3 * scale * dpr] : []);
-
-            const i0 = verts[0] * 3;
-            const i1 = verts[1] * 3;
-
-            ctx.beginPath();
-            ctx.moveTo(
-              toCanvasX(polygon.positions[i0]),
-              toCanvasY(polygon.positions[i0 + 1])
-            );
-            ctx.lineTo(
-              toCanvasX(polygon.positions[i1]),
-              toCanvasY(polygon.positions[i1 + 1])
-            );
-            ctx.stroke();
-          });
-        }
-
-        // Reset line dash
-        ctx.setLineDash([]);
-      };
-
-      setAreaReduction(polygon.data.areaReduction * 100);
-
-      generationTimeRef.current!.textContent = `generated in ${dt.toFixed(
-        2
-      )}ms`;
-
-      // Calculate adjusted dimensions for aspect ratio (same as in drawPolygon)
+      // Adjust content dimensions to maintain correct aspect ratio of the sprite
       let actualContentWidth = contentWidth;
       let actualContentHeight = contentHeight;
       let offsetX = paddingX;
@@ -271,11 +176,95 @@ export function DebugCanvas({
         offsetX = paddingX + (contentWidth - actualContentWidth) / 2;
       }
 
-      if (animate) {
-        // Animation mode: cycle through atlas frames
-        const [cols, rows] = slices;
-        const totalFrames = cols * rows;
+      // Positions are normalized [-0.5, 0.5], need to transform to canvas space with offset
+      const toCanvasX = (x: number) => (x + 0.5) * actualContentWidth + offsetX;
+      const toCanvasY = (y: number) =>
+        (0.5 - y) * actualContentHeight + offsetY; // flip Y
 
+      // What the geometry draws, tinted. It goes under the image, so that the tint is left
+      // where the geometry is drawn and the image has nothing
+      const fillPolygon = (polygon: PolygonGenerator) => {
+        const p = polygon.positions;
+
+        ctx.fillStyle = "rgba(255, 26, 125, 0.2)";
+        ctx.beginPath();
+
+        for (let i = 0; i < polygon.index.length; i += 3) {
+          const [a, b, c] = [0, 1, 2].map((k) => polygon.index[i + k] * 3);
+
+          ctx.moveTo(toCanvasX(p[a]), toCanvasY(p[a + 1]));
+          ctx.lineTo(toCanvasX(p[b]), toCanvasY(p[b + 1]));
+          ctx.lineTo(toCanvasX(p[c]), toCanvasY(p[c + 1]));
+          ctx.closePath();
+        }
+
+        // one fill for all the triangles: where two of them touch, the tint is not doubled
+        ctx.fill();
+      };
+
+      const drawPolygon = (polygon: PolygonGenerator) => {
+        // Draw white rectangle representing the original sprite quad
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+        ctx.lineWidth = 1 * scale * dpr;
+        ctx.setLineDash([3 * scale * dpr, 3 * scale * dpr]);
+        ctx.strokeRect(
+          toCanvasX(-0.5),
+          toCanvasY(0.5),
+          actualContentWidth,
+          actualContentHeight
+        );
+
+        // Count the triangles on each edge, to tell the inner edges from the outline
+        const edgeMap = new Map<string, number>();
+        const edgeKey = (a: number, b: number) =>
+          a < b ? `${a},${b}` : `${b},${a}`;
+
+        const p = polygon.positions;
+
+        for (let i = 0; i < polygon.index.length; i += 3) {
+          // A quad of a frame that has nothing on its rows has no width: it is not drawn
+          const [a, b, c] = [0, 1, 2].map((k) => polygon.index[i + k] * 3);
+          const doubleArea =
+            (p[b] - p[a]) * (p[c + 1] - p[a + 1]) -
+            (p[c] - p[a]) * (p[b + 1] - p[a + 1]);
+          if (Math.abs(doubleArea) < 1e-9) continue;
+
+          for (let k = 0; k < 3; k++) {
+            const key = edgeKey(
+              polygon.index[i + k],
+              polygon.index[i + ((k + 1) % 3)]
+            );
+            edgeMap.set(key, (edgeMap.get(key) || 0) + 1);
+          }
+        }
+
+        // Draw edges with dashed style for inner edges
+        ctx.strokeStyle = "rgb(255, 26, 125)";
+        ctx.lineWidth = 1 * scale * dpr;
+
+        for (const [key, count] of edgeMap) {
+          const [a, b] = key.split(",").map(Number);
+
+          ctx.setLineDash(count > 1 ? [3 * scale * dpr, 3 * scale * dpr] : []);
+
+          ctx.beginPath();
+          ctx.moveTo(
+            toCanvasX(polygon.positions[a * 3]),
+            toCanvasY(polygon.positions[a * 3 + 1])
+          );
+          ctx.lineTo(
+            toCanvasX(polygon.positions[b * 3]),
+            toCanvasY(polygon.positions[b * 3 + 1])
+          );
+          ctx.stroke();
+        }
+
+        // Reset line dash
+        ctx.setLineDash([]);
+      };
+
+      if (animate) {
+        // Animation mode: cycle through atlas frames, each with its own geometry
         let currentFrame = 0;
         const frameDuration = 1000 / fps;
         let lastFrameTime = 0;
@@ -291,6 +280,8 @@ export function DebugCanvas({
             const sx = col * spriteWidth;
             const sy = row * spriteHeight;
 
+            fillPolygon(baker.bake(currentFrame));
+
             // Draw current sprite frame with correct aspect ratio
             ctx.imageSmoothingEnabled = false;
             ctx.drawImage(
@@ -305,11 +296,11 @@ export function DebugCanvas({
               actualContentHeight
             );
 
-            // Draw polygon on top
-            drawPolygon();
+            // Draw the geometry of the frame on top
+            drawPolygon(baker.bake(currentFrame));
 
             // Update frame
-            currentFrame = (currentFrame + 1) % totalFrames;
+            currentFrame = (currentFrame + 1) % baker.frames;
             lastFrameTime = timestamp;
           }
 
@@ -319,31 +310,39 @@ export function DebugCanvas({
         animationFrameRef.current = requestAnimationFrame(animationLoop);
       } else {
         // Static mode: draw once with correct aspect ratio
+        const polygon = baker.bake(0);
+        const bitmap = await createImageBitmap(polygon.imageData);
+        if (cancelled) return;
+
+        fillPolygon(polygon);
+
         ctx.imageSmoothingEnabled = false;
         ctx.drawImage(
-          await createImageBitmap(polygon.imageData),
+          bitmap,
           offsetX,
           offsetY,
           actualContentWidth,
           actualContentHeight
         );
 
-        drawPolygon();
+        drawPolygon(polygon);
       }
     };
 
     // Handle image load - if already cached/complete, generate immediately
     if (shouldReuseImage || image.complete) {
       imageRef.current = image;
-      generatePolygon();
+      generate();
     } else {
       image.onload = () => {
+        if (cancelled) return;
         imageRef.current = image;
-        generatePolygon();
+        generate();
       };
     }
 
     return () => {
+      cancelled = true;
       if (animationFrameRef.current) {
         cancelAnimationFrame(animationFrameRef.current);
         animationFrameRef.current = null;
@@ -353,19 +352,7 @@ export function DebugCanvas({
         imageRef.current = null;
       }
     };
-  }, [
-    debugCanvas,
-    imageSrc,
-    numberOfVertices,
-    threshold,
-    slices,
-    indices,
-    accumulateSprites,
-    animate,
-    containerSize,
-    fps,
-    alphaColor,
-  ]);
+  }, [debugCanvas, imageSrc, settings, animate, containerSize, fps]);
 
   return (
     <div
@@ -379,16 +366,20 @@ export function DebugCanvas({
       }}
     >
       <canvas ref={setDebugCanvas} className="w-full h-full" />
-      <div className="absolute -bottom-4 left-0 right-0 pointer-events-none text-white flex flex-col items-center justify-center gap-1">
+      {/* under the frame, which ends at 6/7 of the canvas */}
+      <div className="absolute top-[90%] left-0 right-0 pointer-events-none text-white flex flex-col items-center justify-center gap-1">
+        {label && (
+          <div className="text-[11px] uppercase tracking-[0.14em] text-[rgb(255,26,125)] font-bold">
+            {label}
+          </div>
+        )}
         <div
           className={cx(
             "font-bold transition-all duration-300 ease-in-out",
             areaReduction < 0 ? "text-red-400" : "text-white"
           )}
         >
-          
-          {(areaReduction * -1).toFixed(2)}
-          % area
+          {(areaReduction * -1).toFixed(2)}% area
         </div>
         {showBackgroundNumber && (
           <div className="absolute text-[10rem] -mt-2 opacity-[0.03] font-extrabold text-nowrap">
@@ -399,11 +390,13 @@ export function DebugCanvas({
             %
           </div>
         )}
-        <div ref={generationTimeRef} className="text-xs opacity-50">
+        <div
+          ref={generationTimeRef}
+          className="text-xs opacity-50 whitespace-nowrap"
+        >
           0ms
         </div>
       </div>
     </div>
   );
 }
-
